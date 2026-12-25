@@ -53,3 +53,15 @@ app.*.map.json
 # Local build-time AI secrets (never commit actual API keys)
 config/ai_secrets.json
 lib/core/config/ai_secrets.g.dart
+
+# Flutter ephemeral & generated plugin files
+android/app/src/main/java/io/flutter/plugins/
+ios/Flutter/ephemeral/
+ios/Flutter/Generated.xcconfig
+ios/Flutter/flutter_export_environment.sh
+ios/Runner/GeneratedPluginRegistrant.*
+macos/Flutter/ephemeral/
+macos/Flutter/GeneratedPluginRegistrant.swift
+
+# Built Android APK binaries (keep out of Git to avoid large-push failures)
+*.apk

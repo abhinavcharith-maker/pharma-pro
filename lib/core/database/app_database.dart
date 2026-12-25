@@ -441,6 +441,26 @@ class CartItemSaleRequest {
   });
 }
 
+class SaleEditItemRequest {
+  final int medicineId;
+  final int? batchId; // null => FIFO oldest unexpired batches / unbatched
+  final double quantity; // in sold unitType ('units' or 'sheets')
+  final String unitType; // 'units' or 'sheets'
+  final double unitPrice; // selling rate per sold unitType
+  final double discountPercent; // display-only per medicine profile rule
+  final double taxPercent;
+
+  const SaleEditItemRequest({
+    required this.medicineId,
+    this.batchId,
+    required this.quantity,
+    required this.unitType,
+    required this.unitPrice,
+    this.discountPercent = 0.0,
+    this.taxPercent = 0.0,
+  });
+}
+
 class RecentActivityItem {
   final int id;
   final String actionType;
@@ -3517,8 +3537,9 @@ class AppDatabase extends _$AppDatabase {
       final med = await (select(
         medicines,
       )..where((m) => m.id.equals(medicineId))).getSingleOrNull();
-      if (med == null || med.isDeleted)
+      if (med == null || med.isDeleted) {
         throw Exception('Medicine profile not found.');
+      }
 
       final oldTotal = med.inventoryQuantity;
       if (oldTotal == targetBaseUnits) return;
@@ -4278,6 +4299,616 @@ class AppDatabase extends _$AppDatabase {
         );
 
         return createdSale;
+      });
+    });
+  }
+
+  /// Returns all batches for [medicineId] that are selectable when editing an
+  /// existing sale line item: every batch that currently has available stock
+  /// (`quantity > 0`) and is not expired, PLUS the currently assigned
+  /// [currentBatchId] (even if its current DB stock is 0 or it expired after
+  /// the original sale date) so the dropdown can always represent the existing
+  /// selection cleanly.
+  Future<List<MedicineBatch>> getEditableBatchesForSaleItem(
+    int medicineId,
+    int? currentBatchId,
+  ) async {
+    final now = DateTime.now();
+    final allBatches =
+        await (select(batches)
+              ..where((b) => b.medicineId.equals(medicineId))
+              ..orderBy([
+                (b) => OrderingTerm.asc(b.expiryDate),
+                (b) => OrderingTerm.asc(b.createdAt),
+                (b) => OrderingTerm.asc(b.id),
+              ]))
+            .get();
+
+    return allBatches.where((b) {
+      if (currentBatchId != null && b.id == currentBatchId) {
+        return true;
+      }
+      return b.quantity > 0.0 &&
+          !IndianDateFormatter.isBatchExpired(b.expiryDate, now);
+    }).toList();
+  }
+
+  /// Atomically edits an existing sales history transaction and reconciles all
+  /// affected batch and medicine inventory quantities.
+  ///
+  /// Any validation failure (empty items, expired batch violation, or
+  /// [InsufficientStockException]) aborts the SQLite transaction so Step 1's
+  /// stock restoration is completely rolled back with zero partial corruption.
+  Future<Sale> editSaleTransaction({
+    required int saleId,
+    required List<SaleEditItemRequest> items,
+    double? subtotal,
+    double overallDiscountPercent = 0.0,
+    double discountAmount = 0.0,
+    double taxAmount = 0.0,
+    double? grandTotal,
+    double? finalTotal,
+    String? paymentMode,
+    String? patientName,
+    String? patientMobile,
+    String? doctorName,
+  }) async {
+    if (items.isEmpty) {
+      throw Exception('A sale must contain at least one item.');
+    }
+    for (final item in items) {
+      if (item.quantity.isNaN || item.quantity.isInfinite || item.quantity <= 0) {
+        throw Exception('Item quantity must be greater than zero.');
+      }
+      if (item.unitPrice.isNaN ||
+          item.unitPrice.isInfinite ||
+          item.unitPrice < 0) {
+        throw Exception('Item unit price cannot be negative.');
+      }
+    }
+
+    final now = DateTime.now();
+
+    return executeWithLockRetry(() async {
+      return transaction(() async {
+        // Step 1 — Load existing sale & old sale_items, atomically restore old stock
+        final existingSale = await (select(
+          sales,
+        )..where((s) => s.id.equals(saleId))).getSingleOrNull();
+        if (existingSale == null) {
+          throw Exception('Sale transaction #$saleId not found.');
+        }
+
+        final oldSaleItems = await (select(
+          saleItems,
+        )..where((si) => si.saleId.equals(saleId))).get();
+
+        final affectedMedicineIds = <int>{};
+        final originalBaseUnitsByBatch = <int, double>{};
+        final preEditInventoryByMedicine = <int, double>{};
+        final medicineCache = <int, Medicine>{};
+
+        Future<Medicine?> loadMedicine(int medicineId) async {
+          if (medicineCache.containsKey(medicineId)) {
+            return medicineCache[medicineId];
+          }
+          final med = await (select(
+            medicines,
+          )..where((m) => m.id.equals(medicineId))).getSingleOrNull();
+          if (med != null) {
+            medicineCache[medicineId] = med;
+          }
+          return med;
+        }
+
+        for (final oldItem in oldSaleItems) {
+          final med = await loadMedicine(oldItem.medicineId);
+          if (med != null) {
+            preEditInventoryByMedicine.putIfAbsent(
+              med.id,
+              () => med.inventoryQuantity,
+            );
+          }
+
+          final double oldBaseUnits =
+              (oldItem.unitType == 'sheets' &&
+                  med != null &&
+                  med.unitsPerSheet > 1)
+              ? (oldItem.quantitySold * med.unitsPerSheet)
+              : oldItem.quantitySold;
+
+          affectedMedicineIds.add(oldItem.medicineId);
+
+          if (med != null) {
+            final restoredMedQty = med.inventoryQuantity + oldBaseUnits;
+            await (update(
+              medicines,
+            )..where((m) => m.id.equals(med.id))).write(
+              MedicinesCompanion(
+                inventoryQuantity: Value(restoredMedQty),
+                updatedAt: Value(now),
+              ),
+            );
+            medicineCache[med.id] = med.copyWith(
+              inventoryQuantity: restoredMedQty,
+              updatedAt: now,
+            );
+          }
+
+          if (oldItem.batchId != null) {
+            final bid = oldItem.batchId!;
+            final existingBatch = await (select(
+              batches,
+            )..where((b) => b.id.equals(bid))).getSingleOrNull();
+            if (existingBatch != null) {
+              final restoredBatchQty = existingBatch.quantity + oldBaseUnits;
+              await (update(batches)..where((b) => b.id.equals(bid))).write(
+                BatchesCompanion(quantity: Value(restoredBatchQty)),
+              );
+              originalBaseUnitsByBatch[bid] =
+                  (originalBaseUnitsByBatch[bid] ?? 0.0) + oldBaseUnits;
+            }
+          }
+        }
+
+        // Step 2 — Validate new edited items against post-restore stock
+        final explicitBatchRequests = <int, double>{};
+        final explicitBatchMedNames = <int, String>{};
+        final explicitBatchMedicineIds = <int, Set<int>>{};
+        final fifoMedicineRequests = <int, double>{};
+        final fifoMedicineNames = <int, String>{};
+        final reservedExplicitByMed = <int, double>{};
+
+        for (final item in items) {
+          final med = await loadMedicine(item.medicineId);
+          if (med == null) {
+            throw Exception('Medicine #${item.medicineId} not found.');
+          }
+          preEditInventoryByMedicine.putIfAbsent(
+            med.id,
+            () => med.inventoryQuantity,
+          );
+          affectedMedicineIds.add(med.id);
+
+          final mode = item.unitType == 'sheets' ? 'sheets' : 'units';
+          final double requiredBaseUnits =
+              (mode == 'sheets' && med.unitsPerSheet > 1)
+              ? (item.quantity * med.unitsPerSheet)
+              : item.quantity;
+
+          if (item.batchId != null) {
+            final bid = item.batchId!;
+            explicitBatchRequests[bid] =
+                (explicitBatchRequests[bid] ?? 0.0) + requiredBaseUnits;
+            explicitBatchMedNames[bid] = med.name;
+            (explicitBatchMedicineIds[bid] ??= <int>{}).add(med.id);
+          } else {
+            fifoMedicineRequests[med.id] =
+                (fifoMedicineRequests[med.id] ?? 0.0) + requiredBaseUnits;
+            fifoMedicineNames[med.id] = med.name;
+          }
+        }
+
+        for (final entry in explicitBatchRequests.entries) {
+          final bid = entry.key;
+          final requiredBaseUnits = entry.value;
+          final medName = explicitBatchMedNames[bid] ?? 'Medicine';
+          final requestedMedIds =
+              explicitBatchMedicineIds[bid] ?? const <int>{};
+
+          final b = await (select(
+            batches,
+          )..where((x) => x.id.equals(bid))).getSingleOrNull();
+          if (b == null) {
+            throw InsufficientStockException(
+              medicineName: medName,
+              available: 0.0,
+              requested: requiredBaseUnits,
+            );
+          }
+          for (final reqMedId in requestedMedIds) {
+            if (b.medicineId != reqMedId) {
+              final wrongMedName = medicineCache[reqMedId]?.name ?? medName;
+              throw Exception(
+                'Selected batch ${b.batchNumber} does not belong to $wrongMedName.',
+              );
+            }
+          }
+
+          // Expiry boundary: allow keeping the same original batch if requested
+          // base units <= original units held by this sale on that batch, even if
+          // it expired after the sale date; block switching to another expired
+          // batch or increasing quantity on an expired batch.
+          if (IndianDateFormatter.isBatchExpired(b.expiryDate, now)) {
+            final originalHeld = originalBaseUnitsByBatch[bid] ?? 0.0;
+            final keptWithinOriginalQty =
+                originalHeld > 0.0 &&
+                requiredBaseUnits <= originalHeld + 0.0001;
+            if (!keptWithinOriginalQty) {
+              throw Exception(
+                originalHeld > 0.0
+                    ? 'Selected batch ${b.batchNumber} for $medName is expired and its quantity cannot be increased.'
+                    : 'Selected batch ${b.batchNumber} for $medName is expired and cannot be sold.',
+              );
+            }
+          }
+
+          if (b.quantity + 0.0001 < requiredBaseUnits) {
+            throw InsufficientStockException(
+              medicineName: medName,
+              available: b.quantity,
+              requested: requiredBaseUnits,
+            );
+          }
+
+          reservedExplicitByMed[b.medicineId] =
+              (reservedExplicitByMed[b.medicineId] ?? 0.0) + requiredBaseUnits;
+        }
+
+        for (final entry in fifoMedicineRequests.entries) {
+          final mid = entry.key;
+          final requiredBaseUnits = entry.value;
+          final medName = fifoMedicineNames[mid] ?? 'Medicine';
+          final med = await (select(
+            medicines,
+          )..where((m) => m.id.equals(mid))).getSingle();
+
+          final rawBatches =
+              await (select(batches)
+                    ..where(
+                      (b) =>
+                          b.medicineId.equals(mid) &
+                          b.quantity.isBiggerThanValue(0.0),
+                    )
+                    ..orderBy([
+                      (b) => OrderingTerm.asc(b.createdAt),
+                      (b) => OrderingTerm.asc(b.id),
+                    ]))
+                  .get();
+          final availableBatchStock = rawBatches
+              .where(
+                (b) => !IndianDateFormatter.isBatchExpired(b.expiryDate, now),
+              )
+              .fold<double>(0.0, (sum, b) {
+                final reserved = explicitBatchRequests[b.id] ?? 0.0;
+                return sum + math.max(0.0, b.quantity - reserved);
+              });
+          final availableInventory = math.max(
+            0.0,
+            med.inventoryQuantity - (reservedExplicitByMed[mid] ?? 0.0),
+          );
+          final available = math.max(availableInventory, availableBatchStock);
+          if (available + 0.0001 < requiredBaseUnits) {
+            throw InsufficientStockException(
+              medicineName: medName,
+              available: available,
+              requested: requiredBaseUnits,
+            );
+          }
+        }
+
+        // Step 3 — Delete old sale_items, deduct new stock, persist updated sale
+        final remainingExplicitReserve = Map<int, double>.from(
+          explicitBatchRequests,
+        );
+
+        await (delete(saleItems)..where((si) => si.saleId.equals(saleId))).go();
+
+        for (final item in items) {
+          final med = await (select(
+            medicines,
+          )..where((m) => m.id.equals(item.medicineId))).getSingle();
+          final mode = item.unitType == 'sheets' ? 'sheets' : 'units';
+          final double totalBaseUnitsToDeduct =
+              (mode == 'sheets' && med.unitsPerSheet > 1)
+              ? (item.quantity * med.unitsPerSheet)
+              : item.quantity;
+          double remainingToDeduct = totalBaseUnitsToDeduct;
+
+          final rawNewInvQty = med.inventoryQuantity - totalBaseUnitsToDeduct;
+          final newInvQty = rawNewInvQty.abs() < 0.0001
+              ? 0.0
+              : math.max(0.0, rawNewInvQty);
+          await (update(
+            medicines,
+          )..where((m) => m.id.equals(med.id))).write(
+            MedicinesCompanion(
+              inventoryQuantity: Value(newInvQty),
+              updatedAt: Value(now),
+            ),
+          );
+
+          if (item.batchId != null) {
+            final b = await (select(
+              batches,
+            )..where((x) => x.id.equals(item.batchId!))).getSingle();
+            if (b.quantity + 0.0001 < remainingToDeduct) {
+              throw InsufficientStockException(
+                medicineName: med.name,
+                available: b.quantity,
+                requested: remainingToDeduct,
+              );
+            }
+            final rawNewBatchQty = b.quantity - remainingToDeduct;
+            final newBatchQty = rawNewBatchQty.abs() < 0.0001
+                ? 0.0
+                : math.max(0.0, rawNewBatchQty);
+            await (update(batches)..where((x) => x.id.equals(b.id))).write(
+              BatchesCompanion(quantity: Value(newBatchQty)),
+            );
+            remainingExplicitReserve[b.id] = math.max(
+              0.0,
+              (remainingExplicitReserve[b.id] ?? 0.0) - remainingToDeduct,
+            );
+
+            final itemSubtotal = item.quantity * item.unitPrice;
+            final itemTax =
+                itemSubtotal * (item.taxPercent.clamp(0.0, 100.0) / 100);
+            // Medicine profile discountPercent is display-only on slips/reports
+            // and must NOT subtract from subtotal or item total.
+            const itemDisc = 0.0;
+            final itemTotal = itemSubtotal + itemTax;
+
+            await into(saleItems).insert(
+              SaleItemsCompanion.insert(
+                saleId: saleId,
+                medicineId: med.id,
+                batchId: Value(b.id),
+                medicineName: med.name,
+                strength: med.strength,
+                quantitySold: item.quantity,
+                unitType: mode,
+                unitPrice: item.unitPrice,
+                subtotal: itemSubtotal,
+                discount: const Value(itemDisc),
+                discountPercent: Value(item.discountPercent),
+                tax: Value(itemTax),
+                total: itemTotal,
+                batchPurchasePrice: Value(b.purchasePrice),
+              ),
+            );
+          } else {
+            // FIFO oldest unexpired available batches first
+            final rawBatches =
+                await (select(batches)
+                      ..where(
+                        (b) =>
+                            b.medicineId.equals(med.id) &
+                            b.quantity.isBiggerThanValue(0.0),
+                      )
+                      ..orderBy([
+                        (b) => OrderingTerm.asc(b.createdAt),
+                        (b) => OrderingTerm.asc(b.id),
+                      ]))
+                    .get();
+            final availableBatches = rawBatches
+                .where(
+                  (b) => !IndianDateFormatter.isBatchExpired(b.expiryDate, now),
+                )
+                .toList();
+
+            for (final b in availableBatches) {
+              if (remainingToDeduct <= 0.0001) break;
+
+              final reservedForExplicit = remainingExplicitReserve[b.id] ?? 0.0;
+              final unreservedQty = math.max(
+                0.0,
+                b.quantity - reservedForExplicit,
+              );
+              if (unreservedQty <= 0.0001) continue;
+
+              final double deductAmount = (unreservedQty >= remainingToDeduct)
+                  ? remainingToDeduct
+                  : unreservedQty;
+              final rawNewBatchQty = b.quantity - deductAmount;
+              if (rawNewBatchQty < -0.0001) {
+                throw Exception('Stock cannot be negative in batch deduction.');
+              }
+              final newBatchQty = rawNewBatchQty.abs() < 0.0001
+                  ? 0.0
+                  : math.max(0.0, rawNewBatchQty);
+
+              await (update(batches)..where((x) => x.id.equals(b.id))).write(
+                BatchesCompanion(quantity: Value(newBatchQty)),
+              );
+
+              final double portion = deductAmount / totalBaseUnitsToDeduct;
+              final itemSubtotal = (item.quantity * portion) * item.unitPrice;
+              final itemTax =
+                  itemSubtotal * (item.taxPercent.clamp(0.0, 100.0) / 100);
+              const itemDisc = 0.0;
+              final itemTotal = itemSubtotal + itemTax;
+
+              await into(saleItems).insert(
+                SaleItemsCompanion.insert(
+                  saleId: saleId,
+                  medicineId: med.id,
+                  batchId: Value(b.id),
+                  medicineName: med.name,
+                  strength: med.strength,
+                  quantitySold: item.quantity * portion,
+                  unitType: mode,
+                  unitPrice: item.unitPrice,
+                  subtotal: itemSubtotal,
+                  discount: const Value(itemDisc),
+                  discountPercent: Value(item.discountPercent),
+                  tax: Value(itemTax),
+                  total: itemTotal,
+                  batchPurchasePrice: Value(b.purchasePrice),
+                ),
+              );
+
+              remainingToDeduct -= deductAmount;
+            }
+
+            if (remainingToDeduct > 0.0001) {
+              final double portion = remainingToDeduct / totalBaseUnitsToDeduct;
+              final itemSubtotal = (item.quantity * portion) * item.unitPrice;
+              final itemTax =
+                  itemSubtotal * (item.taxPercent.clamp(0.0, 100.0) / 100);
+              const itemDisc = 0.0;
+              final itemTotal = itemSubtotal + itemTax;
+
+              await into(saleItems).insert(
+                SaleItemsCompanion.insert(
+                  saleId: saleId,
+                  medicineId: med.id,
+                  batchId: const Value.absent(),
+                  medicineName: med.name,
+                  strength: med.strength,
+                  quantitySold: item.quantity * portion,
+                  unitType: mode,
+                  unitPrice: item.unitPrice,
+                  subtotal: itemSubtotal,
+                  discount: const Value(itemDisc),
+                  discountPercent: Value(item.discountPercent),
+                  tax: Value(itemTax),
+                  total: itemTotal,
+                  batchPurchasePrice: const Value.absent(),
+                ),
+              );
+            }
+          }
+        }
+
+        // Compute and persist updated sale master row
+        // (strictly preserving invoiceNumber, saleDate, and createdAt)
+        final itemsSubtotal = items.fold<double>(
+          0.0,
+          (sum, i) => sum + (i.quantity * i.unitPrice),
+        );
+        final safeSubtotal = math.max(0.0, subtotal ?? itemsSubtotal);
+        final safeTax = math.max(0.0, taxAmount);
+        final safeDiscount = math.max(0.0, discountAmount);
+        final safeOverallDiscountPercent =
+            overallDiscountPercent.clamp(0.0, 100.0);
+        final calculatedTotal = math.max(
+          0.0,
+          (safeSubtotal + safeTax) - safeDiscount,
+        );
+        final safeGrandTotal = finalTotal != null
+            ? math.max(0.0, finalTotal)
+            : (grandTotal != null && grandTotal != calculatedTotal
+                  ? math.max(0.0, grandTotal)
+                  : calculatedTotal);
+
+        final effectivePaymentMode =
+            (paymentMode != null && paymentMode.trim().isNotEmpty)
+            ? paymentMode.trim()
+            : existingSale.paymentMode;
+        final cleanPatientName =
+            (patientName != null && patientName.trim().isNotEmpty)
+            ? patientName.trim()
+            : null;
+        final cleanPatientMobile =
+            (patientMobile != null && patientMobile.trim().isNotEmpty)
+            ? patientMobile.trim()
+            : null;
+        final cleanDoctorName =
+            (doctorName != null && doctorName.trim().isNotEmpty)
+            ? doctorName.trim()
+            : null;
+
+        await (update(sales)..where((s) => s.id.equals(saleId))).write(
+          SalesCompanion(
+            subtotal: Value(safeSubtotal),
+            discountAmount: Value(safeDiscount),
+            overallDiscountPercent: Value(safeOverallDiscountPercent),
+            taxAmount: Value(safeTax),
+            grandTotal: Value(safeGrandTotal),
+            paymentMode: Value(effectivePaymentMode),
+            patientName: Value(cleanPatientName),
+            patientMobile: Value(cleanPatientMobile),
+            doctorName: Value(cleanDoctorName),
+          ),
+        );
+
+        // Upsert patient autocomplete if non-empty
+        if (cleanPatientName != null) {
+          final existingPatient =
+              await (select(patients)
+                    ..where(
+                      (p) =>
+                          p.name.equals(cleanPatientName) &
+                          (cleanPatientMobile != null
+                              ? p.mobile.equals(cleanPatientMobile)
+                              : const Constant(true)),
+                    )
+                    ..orderBy([(p) => OrderingTerm.desc(p.updatedAt)])
+                    ..limit(1))
+                  .getSingleOrNull();
+
+          if (existingPatient != null) {
+            await (update(
+              patients,
+            )..where((p) => p.id.equals(existingPatient.id))).write(
+              PatientsCompanion(
+                mobile: cleanPatientMobile != null
+                    ? Value(cleanPatientMobile)
+                    : const Value.absent(),
+                updatedAt: Value(now),
+              ),
+            );
+          } else {
+            await into(patients).insert(
+              PatientsCompanion.insert(
+                name: cleanPatientName,
+                mobile: Value(cleanPatientMobile),
+              ),
+            );
+          }
+        }
+
+        // Upsert doctor autocomplete if non-empty
+        if (cleanDoctorName != null) {
+          final existingDoc =
+              await (select(doctors)
+                    ..where((d) => d.name.equals(cleanDoctorName))
+                    ..orderBy([(d) => OrderingTerm.desc(d.updatedAt)])
+                    ..limit(1))
+                  .getSingleOrNull();
+          if (existingDoc != null) {
+            await (update(doctors)..where((d) => d.id.equals(existingDoc.id)))
+                .write(DoctorsCompanion(updatedAt: Value(now)));
+          } else {
+            await into(doctors)
+                .insert(DoctorsCompanion.insert(name: cleanDoctorName));
+          }
+        }
+
+        // Sync stock transitions for every affected medicine
+        for (final medId in affectedMedicineIds) {
+          final postMed = await (select(
+            medicines,
+          )..where((m) => m.id.equals(medId))).getSingleOrNull();
+          if (postMed != null) {
+            final preQty =
+                preEditInventoryByMedicine[medId] ?? postMed.inventoryQuantity;
+            final isReduction = postMed.inventoryQuantity < preQty - 0.0001;
+            await _syncStockTransitions(medId, isReduction: isReduction);
+          }
+        }
+
+        final updatedSale = await (select(
+          sales,
+        )..where((s) => s.id.equals(saleId))).getSingle();
+
+        await logActivity(
+          actionType: 'sale_edit',
+          entityType: 'sale',
+          entityId: saleId,
+          description:
+              'Edited sale ${existingSale.invoiceNumber} — ${items.length} ${items.length == 1 ? "medicine" : "medicines"} (₹${safeGrandTotal.toStringAsFixed(2)})',
+        );
+
+        notifyUpdates({
+          TableUpdate.onTable(sales, kind: UpdateKind.update),
+          TableUpdate.onTable(saleItems, kind: UpdateKind.update),
+          TableUpdate.onTable(batches, kind: UpdateKind.update),
+          TableUpdate.onTable(medicines, kind: UpdateKind.update),
+        });
+
+        return updatedSale;
       });
     });
   }
@@ -6935,8 +7566,9 @@ class AppDatabase extends _$AppDatabase {
         continue;
       }
       if (b.quantity > 0) continue; // Stock-bearing batches preserved
-      if (purchaseBatchIds.contains(b.id) || saleBatchIds.contains(b.id))
+      if (purchaseBatchIds.contains(b.id) || saleBatchIds.contains(b.id)) {
         continue; // Referenced batches preserved
+      }
       eligibleBatchesCount++;
     }
 
@@ -6977,8 +7609,9 @@ class AppDatabase extends _$AppDatabase {
           continue;
         }
         if (b.quantity > 0) continue;
-        if (purchaseBatchIds.contains(b.id) || saleBatchIds.contains(b.id))
+        if (purchaseBatchIds.contains(b.id) || saleBatchIds.contains(b.id)) {
           continue;
+        }
         eligibleBatchIds.add(b.id);
       }
 

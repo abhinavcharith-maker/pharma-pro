@@ -52,7 +52,7 @@ class ActivationConfig {
   static const String appName = 'PharmaPro';
 
   /// Application version matching pubspec.yaml.
-  static const String appVersion = '1.0.39';
+  static const String appVersion = '1.0.40';
 
   /// Relative endpoints for AI invoice quota & analysis.
   static const String aiApiAccessEndpoint = '/api/ai/api-access';

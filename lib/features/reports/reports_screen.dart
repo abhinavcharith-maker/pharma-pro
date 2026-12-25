@@ -337,6 +337,12 @@ class _ReportsScreenState extends ConsumerState<ReportsScreen>
         db: db,
         initialMedicinesMap: medicineMap,
         initialBatchesMap: batchMap,
+        onSaleUpdated: () {
+          if (mounted) {
+            _cachedSalesData = null;
+            _fetchSales();
+          }
+        },
       ),
     );
   }
@@ -3331,13 +3337,14 @@ class _BackupDataTabContentState extends ConsumerState<_BackupDataTabContent> {
 // DETAILED SALE VIEW WITH RECEIPT DOWNLOAD (§30, §32, §33)
 // -------------------------------------------------------------
 
-class _SaleDetailModalSheet extends StatefulWidget {
+class _SaleDetailModalSheet extends ConsumerStatefulWidget {
   final Sale sale;
   final List<SaleItem> items;
   final StoreSetting store;
   final AppDatabase db;
   final Map<int, Medicine>? initialMedicinesMap;
   final Map<int, MedicineBatch>? initialBatchesMap;
+  final VoidCallback? onSaleUpdated;
 
   const _SaleDetailModalSheet({
     required this.sale,
@@ -3346,14 +3353,18 @@ class _SaleDetailModalSheet extends StatefulWidget {
     required this.db,
     this.initialMedicinesMap,
     this.initialBatchesMap,
+    this.onSaleUpdated,
   });
 
   @override
-  State<_SaleDetailModalSheet> createState() => _SaleDetailModalSheetState();
+  ConsumerState<_SaleDetailModalSheet> createState() =>
+      _SaleDetailModalSheetState();
 }
 
-class _SaleDetailModalSheetState extends State<_SaleDetailModalSheet>
+class _SaleDetailModalSheetState extends ConsumerState<_SaleDetailModalSheet>
     with WidgetsBindingObserver {
+  late Sale _sale;
+  late List<SaleItem> _items;
   bool _isPrinting = false;
   bool _isDownloading = false;
   bool _isSendingSms = false;
@@ -3365,7 +3376,9 @@ class _SaleDetailModalSheetState extends State<_SaleDetailModalSheet>
   @override
   void initState() {
     super.initState();
-    _customerMobile = widget.sale.patientMobile?.trim();
+    _sale = widget.sale;
+    _items = List<SaleItem>.from(widget.items);
+    _customerMobile = _sale.patientMobile?.trim();
     if (widget.initialMedicinesMap != null) {
       _medicinesMap = Map.from(widget.initialMedicinesMap!);
     }
@@ -3376,25 +3389,34 @@ class _SaleDetailModalSheetState extends State<_SaleDetailModalSheet>
     _loadMissingMetadata();
   }
 
-  Future<void> _loadMissingMetadata() async {
+  Future<void> _loadMissingMetadata({bool forceRefresh = false}) async {
     try {
-      final medIds = widget.items.map((i) => i.medicineId).toSet().toList();
-      final batchIds = widget.items.map((i) => i.batchId).whereType<int>().toSet().toList();
+      final medIds = _items.map((i) => i.medicineId).toSet().toList();
+      final batchIds =
+          _items.map((i) => i.batchId).whereType<int>().toSet().toList();
 
-      final missingMedIds = medIds.where((id) => !_medicinesMap.containsKey(id)).toList();
-      final missingBatchIds = batchIds.where((id) => !_batchesMap.containsKey(id)).toList();
+      final targetMedIds = forceRefresh
+          ? medIds
+          : medIds.where((id) => !_medicinesMap.containsKey(id)).toList();
+      final targetBatchIds = forceRefresh
+          ? batchIds
+          : batchIds.where((id) => !_batchesMap.containsKey(id)).toList();
 
       bool didFetch = false;
-      if (missingMedIds.isNotEmpty) {
-        final meds = await (widget.db.select(widget.db.medicines)..where((t) => t.id.isIn(missingMedIds))).get();
+      if (targetMedIds.isNotEmpty) {
+        final meds = await (widget.db.select(widget.db.medicines)
+              ..where((t) => t.id.isIn(targetMedIds)))
+            .get();
         for (final m in meds) {
           _medicinesMap[m.id] = m;
         }
         didFetch = true;
       }
 
-      if (missingBatchIds.isNotEmpty) {
-        final batches = await (widget.db.select(widget.db.batches)..where((t) => t.id.isIn(missingBatchIds))).get();
+      if (targetBatchIds.isNotEmpty) {
+        final batches = await (widget.db.select(widget.db.batches)
+              ..where((t) => t.id.isIn(targetBatchIds)))
+            .get();
         for (final b in batches) {
           _batchesMap[b.id] = b;
         }
@@ -3405,6 +3427,63 @@ class _SaleDetailModalSheetState extends State<_SaleDetailModalSheet>
         setState(() {});
       }
     } catch (_) {}
+  }
+
+  void _invalidateProvidersAfterSaleEdit() {
+    ref.invalidate(medicinesWithStockStreamProvider);
+    ref.invalidate(activeMedicinesStreamProvider);
+    ref.invalidate(sellMedicinesStreamProvider);
+    ref.invalidate(purchaseMedicinesStreamProvider);
+    ref.invalidate(storageSectionCountsStreamProvider);
+    ref.invalidate(storageMedicinesStreamProvider);
+    ref.invalidate(allBatchesWithMedicineStreamProvider);
+    ref.invalidate(recentTenBatchesStreamProvider);
+    ref.invalidate(batchesForSellingStreamProvider);
+    ref.invalidate(dashboardRecentMedicinesProvider);
+    ref.invalidate(recentActivitiesStreamProvider);
+    ref.invalidate(businessOverviewStatsProvider);
+    ref.invalidate(notificationCountsStreamProvider);
+    ref.invalidate(unseenNotificationCountsStreamProvider);
+    ref.invalidate(seenReminderKeysStreamProvider);
+  }
+
+  Future<void> _handleEditTransaction() async {
+    final updatedSale = await showDialog<Sale>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => _EditSaleTransactionDialog(
+        db: widget.db,
+        sale: _sale,
+        items: _items,
+        initialMedicinesMap: _medicinesMap,
+        initialBatchesMap: _batchesMap,
+      ),
+    );
+
+    if (updatedSale == null || !mounted) return;
+
+    final freshItems = await widget.db.getSaleItemsForSale(updatedSale.id);
+    if (!mounted) return;
+
+    setState(() {
+      _sale = updatedSale;
+      _items = freshItems;
+      _customerMobile = updatedSale.patientMobile?.trim();
+    });
+    await _loadMissingMetadata(forceRefresh: true);
+    _invalidateProvidersAfterSaleEdit();
+    widget.onSaleUpdated?.call();
+
+    if (mounted) {
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+        SnackBar(
+          content: Text(
+            'Transaction #${updatedSale.invoiceNumber} updated and stock adjusted.',
+          ),
+          backgroundColor: AppColors.success,
+        ),
+      );
+    }
   }
 
   @override
@@ -3431,8 +3510,8 @@ class _SaleDetailModalSheetState extends State<_SaleDetailModalSheet>
       final service = BackupExportService(widget.db);
       await service.printSaleReceiptPdf(
         store: widget.store,
-        sale: widget.sale,
-        items: widget.items,
+        sale: _sale,
+        items: _items,
         medicineMap: _medicinesMap,
         batchMap: _batchesMap,
       );
@@ -3456,8 +3535,8 @@ class _SaleDetailModalSheetState extends State<_SaleDetailModalSheet>
       final service = BackupExportService(widget.db);
       final savedPath = await service.downloadSaleReceiptPdf(
         store: widget.store,
-        sale: widget.sale,
-        items: widget.items,
+        sale: _sale,
+        items: _items,
         medicineMap: _medicinesMap,
         batchMap: _batchesMap,
       );
@@ -3627,16 +3706,21 @@ class _SaleDetailModalSheetState extends State<_SaleDetailModalSheet>
         _customerMobile = mobile.trim();
         try {
           await (widget.db.update(widget.db.sales)
-                ..where((t) => t.id.equals(widget.sale.id)))
+                ..where((t) => t.id.equals(_sale.id)))
               .write(SalesCompanion(patientMobile: Value(_customerMobile)));
+          if (mounted) {
+            setState(() {
+              _sale = _sale.copyWith(patientMobile: Value(_customerMobile));
+            });
+          }
         } catch (_) {}
       }
 
       final service = BackupExportService(widget.db);
       final success = await service.sendSaleReceiptSms(
         store: widget.store,
-        sale: widget.sale,
-        items: widget.items,
+        sale: _sale,
+        items: _items,
         mobileNumber: mobile,
       );
 
@@ -3676,16 +3760,21 @@ class _SaleDetailModalSheetState extends State<_SaleDetailModalSheet>
         _customerMobile = mobile.trim();
         try {
           await (widget.db.update(widget.db.sales)
-                ..where((t) => t.id.equals(widget.sale.id)))
+                ..where((t) => t.id.equals(_sale.id)))
               .write(SalesCompanion(patientMobile: Value(_customerMobile)));
+          if (mounted) {
+            setState(() {
+              _sale = _sale.copyWith(patientMobile: Value(_customerMobile));
+            });
+          }
         } catch (_) {}
       }
 
       final service = BackupExportService(widget.db);
       final success = await service.shareSaleReceiptWhatsApp(
         store: widget.store,
-        sale: widget.sale,
-        items: widget.items,
+        sale: _sale,
+        items: _items,
         mobileNumber: mobile,
       );
 
@@ -3974,33 +4063,33 @@ class _SaleDetailModalSheetState extends State<_SaleDetailModalSheet>
     final bottomInset = MediaQuery.viewPaddingOf(context).bottom;
 
     final hasPatient =
-        widget.sale.patientName != null &&
-        widget.sale.patientName!.trim().isNotEmpty;
+        _sale.patientName != null &&
+        _sale.patientName!.trim().isNotEmpty;
     final hasMobile =
-        widget.sale.patientMobile != null &&
-        widget.sale.patientMobile!.trim().isNotEmpty;
+        _sale.patientMobile != null &&
+        _sale.patientMobile!.trim().isNotEmpty;
     final hasDoctor =
-        widget.sale.doctorName != null &&
-        widget.sale.doctorName!.trim().isNotEmpty;
+        _sale.doctorName != null &&
+        _sale.doctorName!.trim().isNotEmpty;
 
-    final double originalItemsSum = widget.items.fold(
+    final double originalItemsSum = _items.fold(
       0.0,
       (sum, i) => sum + (i.unitPrice * i.quantitySold),
     );
-    final double medicineDiscountsSum = widget.items.fold(
+    final double medicineDiscountsSum = _items.fold(
       0.0,
       (sum, i) =>
           sum + (i.discount > 0 ? i.discount : math.max(0.0, (i.unitPrice * i.quantitySold) - i.total)),
     );
     final double subtotalAfterMedDisc =
         math.max(0.0, originalItemsSum - medicineDiscountsSum);
-    final double overallDiscAmount = widget.sale.overallDiscountPercent > 0
-        ? (subtotalAfterMedDisc * (widget.sale.overallDiscountPercent / 100))
-        : math.max(0.0, widget.sale.discountAmount - medicineDiscountsSum);
+    final double overallDiscAmount = _sale.overallDiscountPercent > 0
+        ? (subtotalAfterMedDisc * (_sale.overallDiscountPercent / 100))
+        : math.max(0.0, _sale.discountAmount - medicineDiscountsSum);
     final double totalDiscountAll = medicineDiscountsSum + overallDiscAmount;
     final double taxableValue = math.max(0.0, originalItemsSum - totalDiscountAll);
-    final double totalCgst = widget.sale.taxAmount / 2;
-    final double totalSgst = widget.sale.taxAmount / 2;
+    final double totalCgst = _sale.taxAmount / 2;
+    final double totalSgst = _sale.taxAmount / 2;
 
     return Container(
       constraints: BoxConstraints(
@@ -4040,14 +4129,14 @@ class _SaleDetailModalSheetState extends State<_SaleDetailModalSheet>
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      'Invoice #${widget.sale.invoiceNumber}',
+                      'Invoice #${_sale.invoiceNumber}',
                       style: GoogleFonts.outfit(
                         fontSize: 20,
                         fontWeight: FontWeight.w700,
                       ),
                     ),
                     Text(
-                      '${dateFormat.format(widget.sale.saleDate)} • ${widget.sale.paymentMode}',
+                      '${dateFormat.format(_sale.saleDate)} • ${_sale.paymentMode}',
                       style: GoogleFonts.inter(
                         fontSize: 12,
                         color: AppColors.textSecondary,
@@ -4121,7 +4210,7 @@ class _SaleDetailModalSheetState extends State<_SaleDetailModalSheet>
                                   ),
                                   Expanded(
                                     child: Text(
-                                      widget.sale.patientName!,
+                                      _sale.patientName!,
                                       style: GoogleFonts.inter(
                                         fontSize: 12.5,
                                         fontWeight: FontWeight.w600,
@@ -4146,7 +4235,7 @@ class _SaleDetailModalSheetState extends State<_SaleDetailModalSheet>
                                   ),
                                   Expanded(
                                     child: Text(
-                                      widget.sale.patientMobile!,
+                                      _sale.patientMobile!,
                                       style: GoogleFonts.inter(
                                         fontSize: 12.5,
                                         fontWeight: FontWeight.w600,
@@ -4169,7 +4258,7 @@ class _SaleDetailModalSheetState extends State<_SaleDetailModalSheet>
                                 ),
                                 Expanded(
                                   child: Text(
-                                    'Dr. ${widget.sale.doctorName!}',
+                                    'Dr. ${_sale.doctorName!}',
                                     style: GoogleFonts.inter(
                                       fontSize: 12.5,
                                       fontWeight: FontWeight.w600,
@@ -4186,7 +4275,7 @@ class _SaleDetailModalSheetState extends State<_SaleDetailModalSheet>
 
                   // Purchased Medicines Section
                   Text(
-                    'Purchased Medicines (${widget.items.length})',
+                    'Purchased Medicines (${_items.length})',
                     style: GoogleFonts.outfit(
                       fontSize: 15,
                       fontWeight: FontWeight.w700,
@@ -4194,7 +4283,7 @@ class _SaleDetailModalSheetState extends State<_SaleDetailModalSheet>
                   ),
                   const SizedBox(height: 8),
 
-                  ...widget.items.map((item) {
+                  ..._items.map((item) {
                     final med = _medicinesMap[item.medicineId];
                     final batch = item.batchId != null ? _batchesMap[item.batchId] : null;
 
@@ -4517,7 +4606,7 @@ class _SaleDetailModalSheetState extends State<_SaleDetailModalSheet>
                             ),
                           ],
                         ),
-                        if (widget.sale.taxAmount > 0) ...[
+                        if (_sale.taxAmount > 0) ...[
                           const SizedBox(height: 4),
                           Row(
                             mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -4573,7 +4662,7 @@ class _SaleDetailModalSheetState extends State<_SaleDetailModalSheet>
                               ),
                             ),
                             Text(
-                              currencyFormat.format(widget.sale.grandTotal),
+                              currencyFormat.format(_sale.grandTotal),
                               style: GoogleFonts.outfit(
                                 fontSize: 19,
                                 fontWeight: FontWeight.w800,
@@ -4590,6 +4679,38 @@ class _SaleDetailModalSheetState extends State<_SaleDetailModalSheet>
               ),
             ),
           ),
+
+          // Action Row 0: Edit Transaction
+          SizedBox(
+            width: double.infinity,
+            child: OutlinedButton.icon(
+              key: const Key('btn_edit_sale_transaction'),
+              onPressed: _handleEditTransaction,
+              icon: const Icon(
+                LucideIcons.pencil,
+                size: 16,
+                color: AppColors.primaryDark,
+              ),
+              label: Text(
+                'Edit Transaction',
+                style: GoogleFonts.outfit(
+                  fontSize: 13.5,
+                  fontWeight: FontWeight.w700,
+                  color: AppColors.primaryDark,
+                ),
+              ),
+              style: OutlinedButton.styleFrom(
+                backgroundColor: AppColors.primarySoft,
+                foregroundColor: AppColors.primaryDark,
+                side: const BorderSide(color: AppColors.primary),
+                padding: const EdgeInsets.symmetric(vertical: 10),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(AppRadii.md),
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(height: 8),
 
           // Action buttons: Row 1 (Print & Download) | Row 2 (SMS & WhatsApp)
           Row(
@@ -4729,6 +4850,1297 @@ class _SaleDetailModalSheetState extends State<_SaleDetailModalSheet>
             ],
           ),
         ],
+      ),
+    );
+  }
+}
+
+// -------------------------------------------------------------
+// EDIT SALES HISTORY TRANSACTION MODAL
+// -------------------------------------------------------------
+
+class _EditableSaleLineItem {
+  final int rowId;
+  final int medicineId;
+  final String medicineName;
+  final String strength;
+  final Medicine? medicine;
+  final String unitType; // 'units' or 'sheets'
+  final int unitsPerSheet;
+  final double unitPrice;
+  final double discountPercent;
+  final double taxPercent;
+  final int? originalBatchId;
+  int? selectedBatchId;
+  final List<MedicineBatch> availableBatches;
+  final TextEditingController quantityController;
+
+  _EditableSaleLineItem({
+    required this.rowId,
+    required this.medicineId,
+    required this.medicineName,
+    required this.strength,
+    required this.medicine,
+    required this.unitType,
+    required this.unitsPerSheet,
+    required this.unitPrice,
+    required this.discountPercent,
+    required this.taxPercent,
+    required this.originalBatchId,
+    required this.selectedBatchId,
+    required this.availableBatches,
+    required this.quantityController,
+  });
+
+  double get quantity => double.tryParse(quantityController.text.trim()) ?? 0.0;
+
+  double get baseUnits =>
+      (unitType == 'sheets' && unitsPerSheet > 1)
+          ? (math.max(0.0, quantity) * unitsPerSheet)
+          : math.max(0.0, quantity);
+
+  double get lineSubtotal => math.max(0.0, quantity) * unitPrice;
+
+  double get lineTax => lineSubtotal * (taxPercent.clamp(0.0, 100.0) / 100);
+
+  double get lineTotal => lineSubtotal + lineTax;
+}
+
+class _EditSaleTransactionDialog extends StatefulWidget {
+  final AppDatabase db;
+  final Sale sale;
+  final List<SaleItem> items;
+  final Map<int, Medicine> initialMedicinesMap;
+  final Map<int, MedicineBatch> initialBatchesMap;
+
+  const _EditSaleTransactionDialog({
+    required this.db,
+    required this.sale,
+    required this.items,
+    required this.initialMedicinesMap,
+    required this.initialBatchesMap,
+  });
+
+  @override
+  State<_EditSaleTransactionDialog> createState() =>
+      _EditSaleTransactionDialogState();
+}
+
+class _EditSaleTransactionDialogState
+    extends State<_EditSaleTransactionDialog> {
+  final _formKey = GlobalKey<FormState>();
+  late final TextEditingController _patientNameController;
+  late final TextEditingController _patientMobileController;
+  late final TextEditingController _doctorNameController;
+  late final TextEditingController _overallDiscountController;
+  late final TextEditingController _finalTotalController;
+
+  late String _paymentMode;
+  late List<String> _paymentModes;
+  double _overallDiscountPercent = 0.0;
+  double _initialFlatDiscount = 0.0;
+  double _overallTaxPercent = 0.0;
+
+  bool _isLoading = true;
+  bool _isSaving = false;
+  String? _errorMessage;
+
+  final List<_EditableSaleLineItem> _lines = [];
+  final Map<int, double> _originalBaseUnitsByBatch = {};
+  final Map<int, double> _originalBaseUnitsByMedicine = {};
+  final Map<int, Medicine> _medicinesMap = {};
+
+  @override
+  void initState() {
+    super.initState();
+    _patientNameController = TextEditingController(
+      text: widget.sale.patientName ?? '',
+    );
+    _patientMobileController = TextEditingController(
+      text: widget.sale.patientMobile ?? '',
+    );
+    _doctorNameController = TextEditingController(
+      text: widget.sale.doctorName ?? '',
+    );
+
+    final baseModes = ['Cash', 'UPI', 'Card', 'Credit'];
+    final existingMode = widget.sale.paymentMode.trim().isNotEmpty
+        ? widget.sale.paymentMode.trim()
+        : 'Cash';
+    _paymentModes = baseModes.contains(existingMode)
+        ? baseModes
+        : [...baseModes, existingMode];
+    _paymentMode = existingMode;
+
+    _overallDiscountPercent =
+        widget.sale.overallDiscountPercent.clamp(0.0, 100.0);
+    if (_overallDiscountPercent <= 0 && widget.sale.discountAmount > 0) {
+      _initialFlatDiscount = widget.sale.discountAmount;
+    }
+
+    final itemTaxesSum = widget.items.fold<double>(0.0, (s, i) => s + i.tax);
+    final oldNetBeforeTax = math.max(
+      0.0,
+      widget.sale.subtotal - widget.sale.discountAmount,
+    );
+    if (itemTaxesSum <= 0.0001 &&
+        widget.sale.taxAmount > 0.0001 &&
+        oldNetBeforeTax > 0.0001) {
+      _overallTaxPercent =
+          ((widget.sale.taxAmount / oldNetBeforeTax) * 100).clamp(0.0, 100.0);
+    }
+
+    _overallDiscountController = TextEditingController(
+      text: _overallDiscountPercent > 0
+          ? _formatNumber(_overallDiscountPercent)
+          : '',
+    );
+    _finalTotalController = TextEditingController(
+      text: widget.sale.grandTotal.toStringAsFixed(2),
+    );
+
+    _medicinesMap.addAll(widget.initialMedicinesMap);
+    _loadEditableData();
+  }
+
+  Future<void> _loadEditableData() async {
+    try {
+      final medIds = widget.items.map((i) => i.medicineId).toSet().toList();
+      if (medIds.isNotEmpty) {
+        final meds = await (widget.db.select(widget.db.medicines)
+              ..where((m) => m.id.isIn(medIds)))
+            .get();
+        for (final m in meds) {
+          _medicinesMap[m.id] = m;
+        }
+      }
+
+      for (final oldItem in widget.items) {
+        final med = _medicinesMap[oldItem.medicineId];
+        final ups = (med != null && med.unitsPerSheet > 1)
+            ? med.unitsPerSheet
+            : 1;
+        final oldBaseUnits =
+            (oldItem.unitType == 'sheets' && ups > 1)
+                ? (oldItem.quantitySold * ups)
+                : oldItem.quantitySold;
+        _originalBaseUnitsByMedicine[oldItem.medicineId] =
+            (_originalBaseUnitsByMedicine[oldItem.medicineId] ?? 0.0) +
+                oldBaseUnits;
+        if (oldItem.batchId != null) {
+          _originalBaseUnitsByBatch[oldItem.batchId!] =
+              (_originalBaseUnitsByBatch[oldItem.batchId!] ?? 0.0) +
+                  oldBaseUnits;
+        }
+      }
+
+      final builtLines = <_EditableSaleLineItem>[];
+      for (var i = 0; i < widget.items.length; i++) {
+        final item = widget.items[i];
+        final med = _medicinesMap[item.medicineId];
+        final ups = (med != null && med.unitsPerSheet > 1)
+            ? med.unitsPerSheet
+            : 1;
+        final editableBatches = await widget.db.getEditableBatchesForSaleItem(
+          item.medicineId,
+          item.batchId,
+        );
+
+        int? selectedBatchId = item.batchId;
+        if (selectedBatchId != null &&
+            !editableBatches.any((b) => b.id == selectedBatchId)) {
+          selectedBatchId = null;
+        }
+
+        final double inferredTaxPct =
+            (item.subtotal > 0.0001 && item.tax > 0.0001)
+                ? ((item.tax / item.subtotal) * 100).clamp(0.0, 100.0)
+                : 0.0;
+
+        builtLines.add(
+          _EditableSaleLineItem(
+            rowId: i,
+            medicineId: item.medicineId,
+            medicineName: item.medicineName,
+            strength: item.strength,
+            medicine: med,
+            unitType: item.unitType == 'sheets' ? 'sheets' : 'units',
+            unitsPerSheet: ups,
+            unitPrice: item.unitPrice,
+            discountPercent: item.discountPercent,
+            taxPercent: inferredTaxPct,
+            originalBatchId: item.batchId,
+            selectedBatchId: selectedBatchId,
+            availableBatches: editableBatches,
+            quantityController: TextEditingController(
+              text: _formatNumber(item.quantitySold),
+            ),
+          ),
+        );
+      }
+
+      if (mounted) {
+        setState(() {
+          _lines
+            ..clear()
+            ..addAll(builtLines);
+          _isLoading = false;
+        });
+      } else {
+        for (final line in builtLines) {
+          line.quantityController.dispose();
+        }
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _isLoading = false;
+          _errorMessage = 'Failed to load editable sale details: $e';
+        });
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    _patientNameController.dispose();
+    _patientMobileController.dispose();
+    _doctorNameController.dispose();
+    _overallDiscountController.dispose();
+    _finalTotalController.dispose();
+    for (final line in _lines) {
+      line.quantityController.dispose();
+    }
+    super.dispose();
+  }
+
+  static String _formatNumber(double value) {
+    if ((value - value.roundToDouble()).abs() < 0.001) {
+      return value.round().toString();
+    }
+    return value.toStringAsFixed(2).replaceFirst(RegExp(r'\.?0+$'), '');
+  }
+
+  double _effectiveBatchBaseStock(MedicineBatch batch) {
+    return batch.quantity + (_originalBaseUnitsByBatch[batch.id] ?? 0.0);
+  }
+
+  double _effectiveFifoBaseStock(_EditableSaleLineItem line) {
+    final medInv = line.medicine?.inventoryQuantity ?? 0.0;
+    final heldBySale = _originalBaseUnitsByMedicine[line.medicineId] ?? 0.0;
+    final unexpiredBatchEffective = line.availableBatches
+        .where((b) => !IndianDateFormatter.isBatchExpired(b.expiryDate))
+        .fold<double>(0.0, (sum, b) => sum + _effectiveBatchBaseStock(b));
+    return math.max(medInv + heldBySale, unexpiredBatchEffective);
+  }
+
+  double _toLineDisplayUnits(double baseUnits, _EditableSaleLineItem line) {
+    if (line.unitType == 'sheets' && line.unitsPerSheet > 1) {
+      return baseUnits / line.unitsPerSheet;
+    }
+    return baseUnits;
+  }
+
+  double get _liveSubtotal =>
+      _lines.fold<double>(0.0, (sum, line) => sum + line.lineSubtotal);
+
+  double get _liveDiscountAmount {
+    if (_initialFlatDiscount > 0) {
+      return _initialFlatDiscount.clamp(0.0, _liveSubtotal);
+    }
+    return _liveSubtotal * (_overallDiscountPercent.clamp(0.0, 100.0) / 100);
+  }
+
+  double get _liveNetSubtotal =>
+      math.max(0.0, _liveSubtotal - _liveDiscountAmount);
+
+  double get _liveTaxAmount {
+    final itemTaxes = _lines.fold<double>(0.0, (sum, l) => sum + l.lineTax);
+    if (itemTaxes > 0.0001) {
+      return itemTaxes;
+    }
+    if (_overallTaxPercent > 0.0001) {
+      return _liveNetSubtotal * (_overallTaxPercent.clamp(0.0, 100.0) / 100);
+    }
+    return 0.0;
+  }
+
+  double get _liveGrandTotal => math.max(0.0, _liveNetSubtotal + _liveTaxAmount);
+
+  void _syncFinalTotalFromCalculated() {
+    _finalTotalController.text = _liveGrandTotal.toStringAsFixed(2);
+  }
+
+  void _stepLineQuantity(_EditableSaleLineItem line, double delta) {
+    final current = line.quantity;
+    final next = math.max(1.0, current + delta);
+    line.quantityController.text = _formatNumber(next);
+    setState(() {
+      _errorMessage = null;
+      _syncFinalTotalFromCalculated();
+    });
+  }
+
+  void _removeLineItem(_EditableSaleLineItem line) {
+    if (_lines.length <= 1) return;
+    setState(() {
+      _lines.remove(line);
+      line.quantityController.dispose();
+      _errorMessage = null;
+      _syncFinalTotalFromCalculated();
+    });
+  }
+
+  String _cleanErrorMessage(Object error) {
+    if (error is InsufficientStockException) {
+      return error.toString();
+    }
+    final raw = error.toString();
+    return raw.startsWith('Exception: ') ? raw.substring(11) : raw;
+  }
+
+  Future<void> _handleSave() async {
+    if (_isSaving || _isLoading) return;
+    if (!(_formKey.currentState?.validate() ?? false)) return;
+
+    if (_lines.isEmpty) {
+      setState(() {
+        _errorMessage = 'A sale must contain at least one item.';
+      });
+      return;
+    }
+
+    for (final line in _lines) {
+      if (line.quantity <= 0) {
+        setState(() {
+          _errorMessage =
+              'Please enter a valid quantity greater than 0 for ${line.medicineName}.';
+        });
+        return;
+      }
+    }
+
+    final parsedFinalTotal = double.tryParse(_finalTotalController.text.trim());
+    if (parsedFinalTotal == null || parsedFinalTotal < 0) {
+      setState(() {
+        _errorMessage = 'Please enter a valid Final Total amount.';
+      });
+      return;
+    }
+
+    setState(() {
+      _isSaving = true;
+      _errorMessage = null;
+    });
+
+    try {
+      final requests = _lines.map((line) {
+        return SaleEditItemRequest(
+          medicineId: line.medicineId,
+          batchId: line.selectedBatchId,
+          quantity: line.quantity,
+          unitType: line.unitType,
+          unitPrice: line.unitPrice,
+          discountPercent: line.discountPercent,
+          taxPercent: line.taxPercent,
+        );
+      }).toList();
+
+      final updatedSale = await widget.db.editSaleTransaction(
+        saleId: widget.sale.id,
+        items: requests,
+        subtotal: _liveSubtotal,
+        overallDiscountPercent: _overallDiscountPercent.clamp(0.0, 100.0),
+        discountAmount: _liveDiscountAmount,
+        taxAmount: _liveTaxAmount,
+        grandTotal: _liveGrandTotal,
+        finalTotal: parsedFinalTotal,
+        paymentMode: _paymentMode,
+        patientName: _patientNameController.text.trim(),
+        patientMobile: _patientMobileController.text.trim(),
+        doctorName: _doctorNameController.text.trim(),
+      );
+
+      if (mounted) {
+        Navigator.pop<Sale>(context, updatedSale);
+      }
+    } catch (e) {
+      final msg = _cleanErrorMessage(e);
+      if (mounted) {
+        setState(() {
+          _errorMessage = msg;
+        });
+        ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+          SnackBar(
+            content: Text(msg),
+            backgroundColor: AppColors.error,
+          ),
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _isSaving = false);
+      }
+    }
+  }
+
+  Widget _buildLineItemCard(
+    _EditableSaleLineItem line,
+    NumberFormat currencyFormat,
+  ) {
+    final now = DateTime.now();
+    MedicineBatch? selectedBatch;
+    if (line.selectedBatchId != null) {
+      for (final b in line.availableBatches) {
+        if (b.id == line.selectedBatchId) {
+          selectedBatch = b;
+          break;
+        }
+      }
+    }
+
+    final double effectiveBaseAvail = selectedBatch != null
+        ? _effectiveBatchBaseStock(selectedBatch)
+        : _effectiveFifoBaseStock(line);
+    final double effectiveDisplayAvail =
+        _toLineDisplayUnits(effectiveBaseAvail, line);
+    final bool isSelectedBatchExpired = selectedBatch != null &&
+        IndianDateFormatter.isBatchExpired(selectedBatch.expiryDate, now);
+    final double originalHeldOnSelectedBatch = selectedBatch != null
+        ? (_originalBaseUnitsByBatch[selectedBatch.id] ?? 0.0)
+        : 0.0;
+    final bool exceedsAvailable =
+        line.baseUnits > effectiveBaseAvail + 0.0001 ||
+            (isSelectedBatchExpired &&
+                line.baseUnits > originalHeldOnSelectedBatch + 0.0001);
+
+    final bool showAutoFifoOption =
+        line.originalBatchId == null ||
+            line.selectedBatchId == null ||
+            line.availableBatches.isEmpty;
+
+    final dropdownItems = <DropdownMenuItem<int?>>[
+      if (showAutoFifoOption)
+        DropdownMenuItem<int?>(
+          value: null,
+          child: Text(
+            'Auto FIFO • Avail: ${_formatNumber(_toLineDisplayUnits(_effectiveFifoBaseStock(line), line))} ${line.unitType}',
+            overflow: TextOverflow.ellipsis,
+            maxLines: 1,
+            style: GoogleFonts.inter(fontSize: 12.5, fontWeight: FontWeight.w500),
+          ),
+        ),
+      ...line.availableBatches.map((b) {
+        final expStr = IndianDateFormatter.formatMonthYear(b.expiryDate);
+        final effBase = _effectiveBatchBaseStock(b);
+        final effDisp = _toLineDisplayUnits(effBase, line);
+        final isExp = IndianDateFormatter.isBatchExpired(b.expiryDate, now);
+        final availLabel = line.unitType == 'sheets' && line.unitsPerSheet > 1
+            ? '${_formatNumber(effDisp)} sheets (${_formatNumber(effBase)} u)'
+            : '${_formatNumber(effDisp)} ${line.unitType}';
+        return DropdownMenuItem<int?>(
+          value: b.id,
+          child: Text(
+            '${b.batchNumber} • Exp $expStr • Avail: $availLabel${isExp ? " (Expired)" : ""}',
+            overflow: TextOverflow.ellipsis,
+            maxLines: 1,
+            style: GoogleFonts.inter(
+              fontSize: 12.5,
+              fontWeight: FontWeight.w500,
+              color: isExp ? AppColors.error : AppColors.textPrimary,
+            ),
+          ),
+        );
+      }),
+    ];
+
+    return Container(
+      margin: const EdgeInsets.only(bottom: 10),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: AppColors.surface,
+        borderRadius: BorderRadius.circular(AppRadii.md),
+        border: Border.all(
+          color: exceedsAvailable ? AppColors.error : AppColors.border,
+          width: exceedsAvailable ? 1.3 : 1.0,
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '${line.medicineName}${line.strength.isNotEmpty ? " (${line.strength})" : ""}',
+                      style: GoogleFonts.outfit(
+                        fontSize: 14.5,
+                        fontWeight: FontWeight.w700,
+                        color: AppColors.textPrimary,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      '${currencyFormat.format(line.unitPrice)} / ${line.unitType == "sheets" ? "sheet" : "unit"}${line.unitType == "sheets" && line.unitsPerSheet > 1 ? " (${line.unitsPerSheet} units/sheet)" : ""}',
+                      style: GoogleFonts.inter(
+                        fontSize: 11.5,
+                        color: AppColors.textSecondary,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Text(
+                currencyFormat.format(line.lineTotal),
+                style: GoogleFonts.outfit(
+                  fontSize: 14.5,
+                  fontWeight: FontWeight.w800,
+                  color: AppColors.primaryDark,
+                ),
+              ),
+              if (_lines.length > 1) ...[
+                const SizedBox(width: 4),
+                IconButton(
+                  key: ValueKey('btn_remove_edit_item_${line.rowId}'),
+                  tooltip: 'Remove item',
+                  icon: const Icon(
+                    LucideIcons.trash2,
+                    size: 16,
+                    color: AppColors.error,
+                  ),
+                  padding: const EdgeInsets.all(4),
+                  constraints: const BoxConstraints(),
+                  onPressed: _isSaving ? null : () => _removeLineItem(line),
+                ),
+              ],
+            ],
+          ),
+          const SizedBox(height: 10),
+
+          // Batch Dropdown
+          DropdownButtonFormField<int?>(
+            key: ValueKey('dropdown_edit_item_batch_${line.rowId}'),
+            initialValue: line.selectedBatchId,
+            isExpanded: true,
+            decoration: InputDecoration(
+              labelText: 'Batch Number',
+              labelStyle: GoogleFonts.inter(
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+              ),
+              contentPadding: const EdgeInsets.symmetric(
+                horizontal: 10,
+                vertical: 8,
+              ),
+              filled: true,
+              fillColor: AppColors.background,
+              border: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(AppRadii.sm),
+                borderSide: const BorderSide(color: AppColors.border),
+              ),
+              enabledBorder: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(AppRadii.sm),
+                borderSide: const BorderSide(color: AppColors.border),
+              ),
+            ),
+            items: dropdownItems,
+            onChanged: _isSaving
+                ? null
+                : (val) {
+                    setState(() {
+                      line.selectedBatchId = val;
+                      _errorMessage = null;
+                    });
+                  },
+          ),
+          const SizedBox(height: 10),
+
+          // Quantity Control & Effective Stock Readout
+          Row(
+            children: [
+              Text(
+                'Qty (${line.unitType}):',
+                style: GoogleFonts.inter(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w600,
+                  color: AppColors.textSecondary,
+                ),
+              ),
+              const SizedBox(width: 8),
+              InkWell(
+                key: ValueKey('btn_dec_edit_item_qty_${line.rowId}'),
+                borderRadius: BorderRadius.circular(AppRadii.xs),
+                onTap: (_isSaving || line.quantity <= 1)
+                    ? null
+                    : () => _stepLineQuantity(line, -1),
+                child: Container(
+                  padding: const EdgeInsets.all(6),
+                  decoration: BoxDecoration(
+                    color: AppColors.surfaceElevated,
+                    borderRadius: BorderRadius.circular(AppRadii.xs),
+                    border: Border.all(color: AppColors.border),
+                  ),
+                  child: Icon(
+                    LucideIcons.minus,
+                    size: 14,
+                    color: line.quantity <= 1
+                        ? AppColors.textMuted
+                        : AppColors.textPrimary,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 6),
+              SizedBox(
+                width: 72,
+                child: TextFormField(
+                  key: ValueKey('input_edit_item_qty_${line.rowId}'),
+                  controller: line.quantityController,
+                  enabled: !_isSaving,
+                  textAlign: TextAlign.center,
+                  keyboardType: const TextInputType.numberWithOptions(
+                    decimal: true,
+                  ),
+                  inputFormatters: [
+                    FilteringTextInputFormatter.allow(RegExp(r'^\d*\.?\d{0,2}')),
+                  ],
+                  style: GoogleFonts.inter(
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w700,
+                  ),
+                  decoration: InputDecoration(
+                    isDense: true,
+                    contentPadding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 8,
+                    ),
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(AppRadii.xs),
+                    ),
+                  ),
+                  validator: (val) {
+                    final parsed = double.tryParse(val?.trim() ?? '');
+                    if (parsed == null || parsed <= 0) {
+                      return '> 0';
+                    }
+                    return null;
+                  },
+                  onChanged: (_) {
+                    setState(() {
+                      _errorMessage = null;
+                      _syncFinalTotalFromCalculated();
+                    });
+                  },
+                ),
+              ),
+              const SizedBox(width: 6),
+              InkWell(
+                key: ValueKey('btn_inc_edit_item_qty_${line.rowId}'),
+                borderRadius: BorderRadius.circular(AppRadii.xs),
+                onTap: _isSaving ? null : () => _stepLineQuantity(line, 1),
+                child: Container(
+                  padding: const EdgeInsets.all(6),
+                  decoration: BoxDecoration(
+                    color: AppColors.primarySoft,
+                    borderRadius: BorderRadius.circular(AppRadii.xs),
+                    border: Border.all(
+                      color: AppColors.primary.withValues(alpha: 0.4),
+                    ),
+                  ),
+                  child: const Icon(
+                    LucideIcons.plus,
+                    size: 14,
+                    color: AppColors.primaryDark,
+                  ),
+                ),
+              ),
+              const Spacer(),
+              Flexible(
+                child: Text(
+                  isSelectedBatchExpired
+                      ? 'Expired (Max ${_formatNumber(_toLineDisplayUnits(originalHeldOnSelectedBatch, line))} ${line.unitType})'
+                      : 'Avail: ${_formatNumber(effectiveDisplayAvail)} ${line.unitType}',
+                  textAlign: TextAlign.end,
+                  style: GoogleFonts.inter(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w600,
+                    color: exceedsAvailable
+                        ? AppColors.error
+                        : (isSelectedBatchExpired
+                            ? AppColors.warning
+                            : AppColors.primaryDark),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final currencyFormat = NumberFormat.currency(
+      locale: 'en_IN',
+      symbol: '₹',
+      decimalDigits: 2,
+    );
+    final currentFinalParsed =
+        double.tryParse(_finalTotalController.text.trim());
+    final hasManualTotalOverride = currentFinalParsed != null &&
+        (currentFinalParsed - _liveGrandTotal).abs() > 0.01;
+
+    return Dialog(
+      backgroundColor: AppColors.surface,
+      insetPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 20),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(AppRadii.xl),
+      ),
+      child: ConstrainedBox(
+        constraints: BoxConstraints(
+          maxWidth: 540,
+          maxHeight: MediaQuery.of(context).size.height * 0.90,
+        ),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(18, 16, 18, 16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              // Dialog Header
+              Row(
+                children: [
+                  Container(
+                    padding: const EdgeInsets.all(8),
+                    decoration: BoxDecoration(
+                      color: AppColors.primarySoft,
+                      borderRadius: BorderRadius.circular(AppRadii.sm),
+                    ),
+                    child: const Icon(
+                      LucideIcons.pencil,
+                      size: 18,
+                      color: AppColors.primaryDark,
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'Edit Transaction',
+                          style: GoogleFonts.outfit(
+                            fontSize: 18,
+                            fontWeight: FontWeight.w700,
+                            color: AppColors.textPrimary,
+                          ),
+                        ),
+                        Text(
+                          'Invoice #${widget.sale.invoiceNumber}',
+                          style: GoogleFonts.inter(
+                            fontSize: 12,
+                            color: AppColors.textSecondary,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  IconButton(
+                    icon: const Icon(
+                      LucideIcons.x,
+                      size: 18,
+                      color: AppColors.textSecondary,
+                    ),
+                    onPressed: _isSaving ? null : () => Navigator.pop(context),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              const Divider(height: 1),
+              const SizedBox(height: 10),
+
+              if (_isLoading)
+                const Padding(
+                  padding: EdgeInsets.symmetric(vertical: 48),
+                  child: Center(child: CircularProgressIndicator()),
+                )
+              else
+                Flexible(
+                  child: Form(
+                    key: _formKey,
+                    child: SingleChildScrollView(
+                      physics: const BouncingScrollPhysics(),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          // Line Items Section
+                          Text(
+                            'Line Items (${_lines.length})',
+                            style: GoogleFonts.outfit(
+                              fontSize: 14.5,
+                              fontWeight: FontWeight.w700,
+                              color: AppColors.textPrimary,
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                          ..._lines.map(
+                            (line) => _buildLineItemCard(line, currencyFormat),
+                          ),
+                          const SizedBox(height: 8),
+
+                          // Customer & Prescriber Section
+                          Text(
+                            'Customer & Prescriber Details',
+                            style: GoogleFonts.outfit(
+                              fontSize: 14.5,
+                              fontWeight: FontWeight.w700,
+                              color: AppColors.textPrimary,
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                          TextFormField(
+                            key: const Key('input_edit_sale_patient_name'),
+                            controller: _patientNameController,
+                            enabled: !_isSaving,
+                            decoration: InputDecoration(
+                              labelText: 'Patient Name',
+                              prefixIcon: const Icon(LucideIcons.user, size: 16),
+                              isDense: true,
+                              border: OutlineInputBorder(
+                                borderRadius: BorderRadius.circular(AppRadii.sm),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: 10),
+                          TextFormField(
+                            key: const Key('input_edit_sale_patient_mobile'),
+                            controller: _patientMobileController,
+                            enabled: !_isSaving,
+                            keyboardType: TextInputType.phone,
+                            inputFormatters: [
+                              FilteringTextInputFormatter.digitsOnly,
+                              LengthLimitingTextInputFormatter(10),
+                            ],
+                            decoration: InputDecoration(
+                              labelText: 'Patient Mobile',
+                              prefixIcon: const Icon(LucideIcons.phone, size: 16),
+                              isDense: true,
+                              border: OutlineInputBorder(
+                                borderRadius: BorderRadius.circular(AppRadii.sm),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: 10),
+                          TextFormField(
+                            key: const Key('input_edit_sale_doctor_name'),
+                            controller: _doctorNameController,
+                            enabled: !_isSaving,
+                            decoration: InputDecoration(
+                              labelText: 'Doctor Name',
+                              prefixIcon: const Icon(
+                                LucideIcons.stethoscope,
+                                size: 16,
+                              ),
+                              isDense: true,
+                              border: OutlineInputBorder(
+                                borderRadius: BorderRadius.circular(AppRadii.sm),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: 14),
+
+                          // Payment Mode Section
+                          Text(
+                            'Payment Mode',
+                            style: GoogleFonts.outfit(
+                              fontSize: 14.5,
+                              fontWeight: FontWeight.w700,
+                              color: AppColors.textPrimary,
+                            ),
+                          ),
+                          const SizedBox(height: 6),
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 6,
+                            children: _paymentModes.map((mode) {
+                              final isSelected = _paymentMode == mode;
+                              return ChoiceChip(
+                                key: ValueKey('chip_edit_payment_$mode'),
+                                label: Text(
+                                  mode,
+                                  style: GoogleFonts.inter(
+                                    fontSize: 12.5,
+                                    fontWeight: isSelected
+                                        ? FontWeight.w700
+                                        : FontWeight.w500,
+                                    color: isSelected
+                                        ? AppColors.primaryDark
+                                        : AppColors.textSecondary,
+                                  ),
+                                ),
+                                selected: isSelected,
+                                selectedColor: AppColors.primarySoft,
+                                side: BorderSide(
+                                  color: isSelected
+                                      ? AppColors.primary
+                                      : AppColors.border,
+                                ),
+                                onSelected: _isSaving
+                                    ? null
+                                    : (selected) {
+                                        if (selected) {
+                                          setState(() => _paymentMode = mode);
+                                        }
+                                      },
+                              );
+                            }).toList(),
+                          ),
+                          const SizedBox(height: 14),
+
+                          // Discount & Final Total Section
+                          Text(
+                            'Billing & Totals',
+                            style: GoogleFonts.outfit(
+                              fontSize: 14.5,
+                              fontWeight: FontWeight.w700,
+                              color: AppColors.textPrimary,
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                          Row(
+                            children: [
+                              Expanded(
+                                child: TextFormField(
+                                  key: const Key(
+                                    'input_edit_sale_discount_percent',
+                                  ),
+                                  controller: _overallDiscountController,
+                                  enabled: !_isSaving,
+                                  keyboardType:
+                                      const TextInputType.numberWithOptions(
+                                        decimal: true,
+                                      ),
+                                  inputFormatters: [
+                                    FilteringTextInputFormatter.allow(
+                                      RegExp(r'^\d*\.?\d{0,2}'),
+                                    ),
+                                  ],
+                                  decoration: InputDecoration(
+                                    labelText: 'Overall Discount %',
+                                    suffixText: '%',
+                                    isDense: true,
+                                    border: OutlineInputBorder(
+                                      borderRadius: BorderRadius.circular(
+                                        AppRadii.sm,
+                                      ),
+                                    ),
+                                  ),
+                                  onChanged: (val) {
+                                    final parsed =
+                                        double.tryParse(val.trim()) ?? 0.0;
+                                    setState(() {
+                                      _initialFlatDiscount = 0.0;
+                                      _overallDiscountPercent =
+                                          parsed.clamp(0.0, 100.0);
+                                      _errorMessage = null;
+                                      _syncFinalTotalFromCalculated();
+                                    });
+                                  },
+                                ),
+                              ),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: TextFormField(
+                                  key: const Key('input_edit_sale_final_total'),
+                                  controller: _finalTotalController,
+                                  enabled: !_isSaving,
+                                  keyboardType:
+                                      const TextInputType.numberWithOptions(
+                                        decimal: true,
+                                      ),
+                                  inputFormatters: [
+                                    FilteringTextInputFormatter.allow(
+                                      RegExp(r'^\d*\.?\d{0,2}'),
+                                    ),
+                                  ],
+                                  decoration: InputDecoration(
+                                    labelText: 'Final Total',
+                                    prefixText: '₹ ',
+                                    isDense: true,
+                                    border: OutlineInputBorder(
+                                      borderRadius: BorderRadius.circular(
+                                        AppRadii.sm,
+                                      ),
+                                    ),
+                                  ),
+                                  validator: (val) {
+                                    final parsed =
+                                        double.tryParse(val?.trim() ?? '');
+                                    if (parsed == null || parsed < 0) {
+                                      return 'Invalid';
+                                    }
+                                    return null;
+                                  },
+                                  onChanged: (_) {
+                                    setState(() {
+                                      _errorMessage = null;
+                                    });
+                                  },
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 10),
+
+                          // Live Calculated Breakdown
+                          Container(
+                            width: double.infinity,
+                            padding: const EdgeInsets.all(12),
+                            decoration: BoxDecoration(
+                              color: AppColors.primarySoft,
+                              borderRadius: BorderRadius.circular(AppRadii.md),
+                              border: Border.all(
+                                color: AppColors.primaryVibrant.withValues(
+                                  alpha: 0.3,
+                                ),
+                              ),
+                            ),
+                            child: Column(
+                              children: [
+                                Row(
+                                  mainAxisAlignment:
+                                      MainAxisAlignment.spaceBetween,
+                                  children: [
+                                    Text(
+                                      'Subtotal:',
+                                      style: GoogleFonts.inter(
+                                        fontSize: 12.5,
+                                        color: AppColors.textSecondary,
+                                      ),
+                                    ),
+                                    Text(
+                                      currencyFormat.format(_liveSubtotal),
+                                      style: GoogleFonts.inter(
+                                        fontSize: 12.5,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                if (_liveDiscountAmount > 0.0001) ...[
+                                  const SizedBox(height: 4),
+                                  Row(
+                                    mainAxisAlignment:
+                                        MainAxisAlignment.spaceBetween,
+                                    children: [
+                                      Text(
+                                        'Discount${_overallDiscountPercent > 0 ? " (${_formatNumber(_overallDiscountPercent)}%)" : ""}:',
+                                        style: GoogleFonts.inter(
+                                          fontSize: 12.5,
+                                          color: AppColors.success,
+                                          fontWeight: FontWeight.w600,
+                                        ),
+                                      ),
+                                      Text(
+                                        '- ${currencyFormat.format(_liveDiscountAmount)}',
+                                        style: GoogleFonts.inter(
+                                          fontSize: 12.5,
+                                          color: AppColors.success,
+                                          fontWeight: FontWeight.w700,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ],
+                                if (_liveTaxAmount > 0.0001) ...[
+                                  const SizedBox(height: 4),
+                                  Row(
+                                    mainAxisAlignment:
+                                        MainAxisAlignment.spaceBetween,
+                                    children: [
+                                      Text(
+                                        'Tax:',
+                                        style: GoogleFonts.inter(
+                                          fontSize: 12.5,
+                                          color: AppColors.textSecondary,
+                                        ),
+                                      ),
+                                      Text(
+                                        '+ ${currencyFormat.format(_liveTaxAmount)}',
+                                        style: GoogleFonts.inter(
+                                          fontSize: 12.5,
+                                          fontWeight: FontWeight.w600,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ],
+                                const SizedBox(height: 6),
+                                const Divider(height: 1),
+                                const SizedBox(height: 6),
+                                Row(
+                                  mainAxisAlignment:
+                                      MainAxisAlignment.spaceBetween,
+                                  children: [
+                                    Text(
+                                      'Calculated Total:',
+                                      style: GoogleFonts.outfit(
+                                        fontSize: 14,
+                                        fontWeight: FontWeight.w700,
+                                      ),
+                                    ),
+                                    Text(
+                                      currencyFormat.format(_liveGrandTotal),
+                                      style: GoogleFonts.outfit(
+                                        fontSize: 15.5,
+                                        fontWeight: FontWeight.w800,
+                                        color: AppColors.primaryDark,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                if (hasManualTotalOverride) ...[
+                                  const SizedBox(height: 4),
+                                  Align(
+                                    alignment: Alignment.centerRight,
+                                    child: TextButton(
+                                      onPressed: _isSaving
+                                          ? null
+                                          : () => setState(
+                                                _syncFinalTotalFromCalculated,
+                                              ),
+                                      style: TextButton.styleFrom(
+                                        padding: EdgeInsets.zero,
+                                        minimumSize: Size.zero,
+                                        tapTargetSize:
+                                            MaterialTapTargetSize.shrinkWrap,
+                                      ),
+                                      child: Text(
+                                        'Reset Final Total to Calculated',
+                                        style: GoogleFonts.inter(
+                                          fontSize: 11.5,
+                                          fontWeight: FontWeight.w600,
+                                          color: AppColors.primary,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+
+              // Inline Error Banner
+              if (_errorMessage != null) ...[
+                const SizedBox(height: 8),
+                Container(
+                  key: const Key('edit_sale_error_banner'),
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: AppColors.errorBg,
+                    borderRadius: BorderRadius.circular(AppRadii.sm),
+                    border: Border.all(
+                      color: AppColors.error.withValues(alpha: 0.5),
+                    ),
+                  ),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Icon(
+                        LucideIcons.alertCircle,
+                        size: 16,
+                        color: AppColors.error,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          _errorMessage!,
+                          style: GoogleFonts.inter(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                            color: AppColors.error,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+
+              const SizedBox(height: 12),
+
+              // Dialog Actions
+              Row(
+                children: [
+                  Expanded(
+                    child: OutlinedButton(
+                      onPressed: _isSaving ? null : () => Navigator.pop(context),
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: AppColors.textSecondary,
+                        side: const BorderSide(color: AppColors.border),
+                        padding: const EdgeInsets.symmetric(vertical: 12),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(AppRadii.md),
+                        ),
+                      ),
+                      child: Text(
+                        'Cancel',
+                        style: GoogleFonts.outfit(
+                          fontWeight: FontWeight.w700,
+                          fontSize: 14,
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    flex: 2,
+                    child: ElevatedButton.icon(
+                      key: const Key('btn_save_edit_sale_transaction'),
+                      onPressed: (_isSaving || _isLoading) ? null : _handleSave,
+                      icon: _isSaving
+                          ? const SizedBox(
+                              width: 15,
+                              height: 15,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: Colors.white,
+                              ),
+                            )
+                          : const Icon(LucideIcons.checkCircle2, size: 16),
+                      label: Text(
+                        _isSaving ? 'Saving...' : 'Save Changes',
+                        style: GoogleFonts.outfit(
+                          fontWeight: FontWeight.w700,
+                          fontSize: 14,
+                        ),
+                      ),
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: AppColors.primary,
+                        foregroundColor: Colors.white,
+                        padding: const EdgeInsets.symmetric(vertical: 12),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(AppRadii.md),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }

@@ -7,6 +7,7 @@ import 'package:google_fonts/google_fonts.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import '../../core/config/support_config.dart';
 import '../../core/models/activation_models.dart';
 import '../../core/providers/app_providers.dart';
 import '../../core/services/activation_service.dart';
@@ -478,7 +479,8 @@ class _AppActivationScreenState extends ConsumerState<AppActivationScreen> {
         setState(() {
           _isLoading = false;
           _statusMessage = null;
-          _errorMessage = 'Your subscription or trial remains expired on the server. Please contact ZERONNN TECHNOLOGIES support (8500142825) for renewal or activation.';
+          _errorMessage =
+              'Your subscription or trial remains expired on the server. Please contact ${SupportConfig.companyName} support (${SupportConfig.formattedSupportPhone}) for renewal or activation.';
         });
         return;
       }
@@ -488,7 +490,8 @@ class _AppActivationScreenState extends ConsumerState<AppActivationScreen> {
       setState(() {
         _isLoading = false;
         _statusMessage = null;
-        _errorMessage = 'Your subscription or trial remains expired on the server. Please contact ZERONNN TECHNOLOGIES support (8500142825) for renewal or activation.';
+        _errorMessage =
+            'Your subscription or trial remains expired on the server. Please contact ${SupportConfig.companyName} support (${SupportConfig.formattedSupportPhone}) for renewal or activation.';
       });
     } else {
       setState(() {
@@ -622,8 +625,8 @@ class _AppActivationScreenState extends ConsumerState<AppActivationScreen> {
     final subtitle = isReboot
         ? 'A quick online verification is required after device restart or restore to resume offline operations.'
         : (isSubExpired
-              ? 'Your subscription access has expired. If you have renewed or extended your plan with ZERONNN TECHNOLOGIES (8500142825), tap Check Status / Retry below.'
-              : 'Your free trial has concluded. If you have contacted ZERONNN TECHNOLOGIES (8500142825) to activate your account, tap Check Status / Retry below.');
+              ? 'Your subscription access has expired. If you have renewed or extended your plan with ${SupportConfig.companyName} (${SupportConfig.formattedSupportPhone}), tap Check Status / Retry below.'
+              : 'Your free trial has concluded. If you have contacted ${SupportConfig.companyName} (${SupportConfig.formattedSupportPhone}) to activate your account, tap Check Status / Retry below.');
 
     return Column(
       mainAxisSize: MainAxisSize.min,
@@ -655,7 +658,7 @@ class _AppActivationScreenState extends ConsumerState<AppActivationScreen> {
         Center(
           child: InkWell(
             onTap: () async {
-              final uri = Uri.parse('tel:8500142825');
+              final uri = SupportConfig.phoneUri;
               if (await canLaunchUrl(uri)) {
                 await launchUrl(uri);
               }
@@ -675,7 +678,7 @@ class _AppActivationScreenState extends ConsumerState<AppActivationScreen> {
                     ),
                     const SizedBox(width: 6),
                     Text(
-                      'Customer Care: 8500142825',
+                      'Customer Care: ${SupportConfig.formattedSupportPhone}',
                       style: GoogleFonts.inter(
                         fontSize: 13,
                         fontWeight: FontWeight.w700,
@@ -1244,7 +1247,7 @@ class _AppActivationScreenState extends ConsumerState<AppActivationScreen> {
           ),
           const SizedBox(height: 6),
           Text(
-            'Your subscription access has expired. If you have renewed or extended your plan with ZERONNN TECHNOLOGIES (8500142825), click below to check status or enter your renewal activation code.',
+            'Your subscription access has expired. If you have renewed or extended your plan with ${SupportConfig.companyName} (${SupportConfig.formattedSupportPhone}), click below to check status or enter your renewal activation code.',
             style: GoogleFonts.inter(
               fontSize: 12.5,
               color: const Color(0xFF7F1D1D),
@@ -2256,26 +2259,41 @@ class _AppActivationScreenState extends ConsumerState<AppActivationScreen> {
                 ),
               ),
               const SizedBox(height: 8),
-              Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  const Icon(
-                    LucideIcons.phoneCall,
-                    size: 14,
-                    color: AppColors.primaryDark,
+              InkWell(
+                onTap: () async {
+                  final uri = SupportConfig.phoneUri;
+                  if (await canLaunchUrl(uri)) {
+                    await launchUrl(uri);
+                  }
+                },
+                borderRadius: BorderRadius.circular(AppRadii.sm),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 4,
                   ),
-                  const SizedBox(width: 6),
-                  Text(
-                    '8500142825',
-                    textAlign: TextAlign.center,
-                    style: GoogleFonts.outfit(
-                      fontSize: 16,
-                      fontWeight: FontWeight.w800,
-                      color: AppColors.primaryDark,
-                      letterSpacing: 0.5,
-                    ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Icon(
+                        LucideIcons.phoneCall,
+                        size: 14,
+                        color: AppColors.primaryDark,
+                      ),
+                      const SizedBox(width: 6),
+                      Text(
+                        SupportConfig.formattedSupportPhone,
+                        textAlign: TextAlign.center,
+                        style: GoogleFonts.outfit(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w800,
+                          color: AppColors.primaryDark,
+                          letterSpacing: 0.5,
+                        ),
+                      ),
+                    ],
                   ),
-                ],
+                ),
               ),
               const SizedBox(height: 6),
               Row(
